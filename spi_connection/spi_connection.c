@@ -9,60 +9,53 @@
 
 #define SPI_PORT spi0
 #define PIN_MISO 16
-#define PIN_CS   17
-#define PIN_SCK  18
+#define PIN_CS 17
+#define PIN_SCK 18
 #define PIN_MOSI 19
-#define PIN_DR   20
 
-#define XFER_LEN  512                 // must equal FRAME_XFER_LEN on the nRF
-#define SPI_HZ    (1 * 1000 * 1000)   // raise to 4 MHz once the wiring is solid
-#define MAX_FRAME 131072              // worst case RLE frame is about 128010 bytes with framing
+#define XFER_LEN 512 // must equal FRAME_XFER_LEN on the nRF
+#define SPI_HZ (1 * 1000 * 1000)
+#define MAX_FRAME 131072 // worst case RLE frame is about 128010 bytes with framing
 
 static uint8_t frame_buf[MAX_FRAME];
 static uint8_t chunk[XFER_LEN];
-static int chunk_pos = XFER_LEN;      // start empty so the first call refills
+static int chunk_pos = XFER_LEN; // start empty so the first call refills
 
-static void cs_select(void)
+static inline uint8_t slave_read_byte(void)
 {
-    gpio_put(PIN_CS, 0);
-    sleep_us(10);
-}
-
-static void cs_deselect(void)
-{
-    sleep_us(10);
-    gpio_put(PIN_CS, 1);
-}
-
-// Pull one 512 byte block from the nRF. Only clocks when DR is high.
-static void refill_chunk(void)
-{
-    static const uint8_t zeros[XFER_LEN] = {0};
-
-    // wait until the nRF has armed a block
-    while (!gpio_get(PIN_DR))
+    // Wait until the nRF master clocks in a byte into the RX FIFO
+    while (!spi_is_readable(SPI_PORT))
+    {
         tight_loop_contents();
-
-    cs_select();
-    spi_write_read_blocking(SPI_PORT, zeros, chunk, XFER_LEN);
-    cs_deselect();
-
-    // The nRF drops DR from its END interrupt. Wait for that so a stale
-    // high from this transfer is not mistaken for the next block.
-    absolute_time_t deadline = make_timeout_time_us(2000);
-    while (gpio_get(PIN_DR) && !time_reached(deadline))
-        tight_loop_contents();
-
-    chunk_pos = 0;
+    }
+    return (uint8_t)(spi_get_hw(SPI_PORT)->dr);
 }
+
 
 static uint8_t next_byte(void)
 {
     if (chunk_pos >= XFER_LEN)
-        refill_chunk();
+    {
+        // refill the chunk
+        spi_read_blocking(SPI_PORT, 0, chunk, XFER_LEN);
+        chunk_pos = 0;
+    }
     return chunk[chunk_pos++];
 }
 
+static void resync_hello(void)
+{
+    uint8_t b;
+    // discard anything already sitting in the FIFO
+    while (spi_is_readable(SPI_PORT))
+        (void)spi_get_hw(SPI_PORT)->dr;
+
+    // consume bytes until we see the start of the message
+    do
+    {
+        spi_read_blocking(SPI_PORT, 0, &b, 1);
+    } while (b != 'H');
+}
 static uint16_t crc16(const uint8_t *d, size_t n)
 {
     uint16_t crc = 0xFFFF;
@@ -74,26 +67,52 @@ static uint16_t crc16(const uint8_t *d, size_t n)
     }
     return crc;
 }
+// non-blocking, like spi_getc
+static bool pico_spi_getc(uint8_t *out)
+{
+    if (!spi_is_readable(SPI_PORT))
+        return false;
+    *out = (uint8_t)spi_get_hw(SPI_PORT)->dr;
+    return true;
+}
 
 // Reads one packet into frame_buf: AA 55 | TYPE | LEN(4 LE) | PAYLOAD | CRC(2 LE)
 // Returns the total packet length, or 0 on a bad length or CRC.
 static size_t spi_receive_frame(void)
 {
-    // 1. hunt for sync (can straddle chunk boundaries, next_byte handles that)
-    uint8_t prev = 0, b;
+
+  
+
+    // uint8_t buf[12];
+    // spi_read_blocking(SPI_PORT, 0, buf, sizeof(buf));
+    // printf("rx: ");
+    // for (int i = 0; i < 12; i++)
+    //     printf("%02X ", buf[i]);
+    // // sleep_ms(200);
+    // printf("\n");
+
+    // return 0; // nothing to forward yet
+    // // 1. hunt for sync (can straddle chunk boundaries, next_byte handles that)
+   uint8_t prev = 0, b = 0;
+
+    // 1. Hunt for sync words (0xAA followed by 0x55)
     while (true)
     {
-        b = next_byte();
+        b = slave_read_byte();
+        printf("spi_receive_frame: got byte %02X\n", b);
         if (prev == 0xAA && b == 0x55)
             break;
         prev = b;
     }
+
     frame_buf[0] = 0xAA;
     frame_buf[1] = 0x55;
 
-    // 2. type + 4 byte little endian length
-    for (int i = 0; i < 5; i++)
-        frame_buf[2 + i] = next_byte();
+    // 2. Read type (1 byte) + payload length (4 bytes LE)
+    for (int i = 2; i < 7; i++)
+    {
+        frame_buf[i] = slave_read_byte();
+    }
 
     uint32_t len = (uint32_t)frame_buf[3] |
                    ((uint32_t)frame_buf[4] << 8) |
@@ -101,21 +120,26 @@ static size_t spi_receive_frame(void)
                    ((uint32_t)frame_buf[6] << 24);
 
     if (len > MAX_FRAME - 9)
-        return 0;
+    {
+        return 0; // Invalid length or desync
+    }
 
-    // 3. payload + crc
+    // 3. Read payload + 2-byte CRC
     size_t total = 7 + (size_t)len + 2;
     for (size_t i = 7; i < total; i++)
-        frame_buf[i] = next_byte();
+    {
+        frame_buf[i] = slave_read_byte();
+    }
 
-    // 4. CRC covers TYPE + LENGTH + PAYLOAD (not the sync bytes)
+    // 4. Verify CRC (covers TYPE + LENGTH + PAYLOAD)
     uint16_t rx_crc = (uint16_t)frame_buf[total - 2] | ((uint16_t)frame_buf[total - 1] << 8);
     if (crc16(&frame_buf[2], 5 + (size_t)len) != rx_crc)
-        return 0;
+    {
+        return 0; // Checksum mismatch
+    }
 
     return total;
 }
-
 // Forward the packet to the host unchanged. No text, no markers.
 static void send_frame_usb(const uint8_t *data, size_t length)
 {
@@ -128,37 +152,55 @@ static void send_frame_usb(const uint8_t *data, size_t length)
         stdio_put_string((const char *)data + sent, (int)n, false, false);
         sent += n;
     }
+    printf("Frame sent via USB %lu bytes and data: ", (unsigned long)length);
+    for (size_t i = 0; i < length; i++)
+    {
+        printf("%02X ", data[i]);
+    }
+    printf("\n");
     stdio_flush();
 }
-
 int main(void)
 {
-    stdio_init_all();
-    stdio_set_translate_crlf(&stdio_usb, false);   // once, so 0x0A bytes are never expanded
+  stdio_init_all();
+    stdio_set_translate_crlf(&stdio_usb, false);
 
     spi_init(SPI_PORT, SPI_HZ);
-    spi_set_format(SPI_PORT, 8, SPI_CPOL_0, SPI_CPHA_0, SPI_MSB_FIRST);   // mode 0, matches nRF CONFIG = 0
+
+    // Ensure this mode matches your nRF setting!
+    // If nRF uses MODE_0: CPOL=0, CPHA=0
+    // If nRF uses MODE_1: CPOL=0, CPHA=1
+    spi_set_format(SPI_PORT, 8, SPI_CPOL_0, SPI_CPHA_1, SPI_MSB_FIRST);
+
+    spi_set_slave(SPI_PORT, true);
 
     gpio_set_function(PIN_MISO, GPIO_FUNC_SPI);
     gpio_set_function(PIN_SCK,  GPIO_FUNC_SPI);
     gpio_set_function(PIN_MOSI, GPIO_FUNC_SPI);
+    gpio_set_function(PIN_CS,   GPIO_FUNC_SPI);
 
-    gpio_init(PIN_CS);
-    gpio_set_dir(PIN_CS, GPIO_OUT);
-    gpio_put(PIN_CS, 1);
+    // Optional: Add weak pull-up on CS and pull-down on SCK to avoid floating edges
 
-    gpio_init(PIN_DR);
-    gpio_set_dir(PIN_DR, GPIO_IN);
-    gpio_pull_down(PIN_DR);
-
-    while (!stdio_usb_connected())
-        sleep_ms(100);
-
+    printf("SPI to USB bridge starting\n");
+    // resync_hello();
+    // uint8_t buf[12];
+    // buf[0] = 'H';
+    // spi_read_blocking(SPI_PORT, 0, &buf[1], 11);
     while (true)
     {
         size_t len = spi_receive_frame();
+        printf("spi_receive_frame returned %lu\n", (unsigned long)len);
         if (len)
+        {
+
+            printf("Frame received via SPI %lu bytes and data: ", (unsigned long)len);
+            for (size_t i = 0; i < len; i++)
+            {
+                printf("%02X ", frame_buf[i]);
+            }
+            printf("\n");
             send_frame_usb(frame_buf, len);
+        }
         // on a bad CRC or length we just loop and hunt for the next sync
     }
 }
