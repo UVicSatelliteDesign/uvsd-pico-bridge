@@ -18,8 +18,6 @@
 #define MAX_FRAME 131072 // worst case RLE frame is about 128010 bytes with framing
 
 static uint8_t frame_buf[MAX_FRAME];
-static uint8_t chunk[XFER_LEN];
-static int chunk_pos = XFER_LEN; // start empty so the first call refills
 
 static inline uint8_t slave_read_byte(void)
 {
@@ -29,18 +27,6 @@ static inline uint8_t slave_read_byte(void)
         tight_loop_contents();
     }
     return (uint8_t)(spi_get_hw(SPI_PORT)->dr);
-}
-
-
-static uint8_t next_byte(void)
-{
-    if (chunk_pos >= XFER_LEN)
-    {
-        // refill the chunk
-        spi_read_blocking(SPI_PORT, 0, chunk, XFER_LEN);
-        chunk_pos = 0;
-    }
-    return chunk[chunk_pos++];
 }
 
 static void resync_hello(void)
@@ -81,19 +67,8 @@ static bool pico_spi_getc(uint8_t *out)
 static size_t spi_receive_frame(void)
 {
 
-  
-
-    // uint8_t buf[12];
-    // spi_read_blocking(SPI_PORT, 0, buf, sizeof(buf));
-    // printf("rx: ");
-    // for (int i = 0; i < 12; i++)
-    //     printf("%02X ", buf[i]);
-    // // sleep_ms(200);
-    // printf("\n");
-
-    // return 0; // nothing to forward yet
-    // // 1. hunt for sync (can straddle chunk boundaries, next_byte handles that)
-   uint8_t prev = 0, b = 0;
+ 
+    uint8_t prev = 0, b = 0;
 
     // 1. Hunt for sync words (0xAA followed by 0x55)
     while (true)
@@ -162,26 +137,26 @@ static void send_frame_usb(const uint8_t *data, size_t length)
 }
 int main(void)
 {
-  stdio_init_all();
+    stdio_init_all();
     stdio_set_translate_crlf(&stdio_usb, false);
 
     spi_init(SPI_PORT, SPI_HZ);
 
-    // Ensure this mode matches your nRF setting!
-    // If nRF uses MODE_0: CPOL=0, CPHA=0
-    // If nRF uses MODE_1: CPOL=0, CPHA=1
+    // MODE MUST MATCH THE nRF MASTER
     spi_set_format(SPI_PORT, 8, SPI_CPOL_0, SPI_CPHA_1, SPI_MSB_FIRST);
 
     spi_set_slave(SPI_PORT, true);
 
     gpio_set_function(PIN_MISO, GPIO_FUNC_SPI);
-    gpio_set_function(PIN_SCK,  GPIO_FUNC_SPI);
+    gpio_set_function(PIN_SCK, GPIO_FUNC_SPI);
     gpio_set_function(PIN_MOSI, GPIO_FUNC_SPI);
-    gpio_set_function(PIN_CS,   GPIO_FUNC_SPI);
+    gpio_set_function(PIN_CS, GPIO_FUNC_SPI);
 
-    // Optional: Add weak pull-up on CS and pull-down on SCK to avoid floating edges
-
+    
     printf("SPI to USB bridge starting\n");
+    // TEST CONNECTION WITH NRFBOARD SEND A HELLO WORLD MESSAGE 
+    // AND SYNC WITH NRF 
+
     // resync_hello();
     // uint8_t buf[12];
     // buf[0] = 'H';
@@ -189,18 +164,10 @@ int main(void)
     while (true)
     {
         size_t len = spi_receive_frame();
-        printf("spi_receive_frame returned %lu\n", (unsigned long)len);
         if (len)
         {
 
-            printf("Frame received via SPI %lu bytes and data: ", (unsigned long)len);
-            for (size_t i = 0; i < len; i++)
-            {
-                printf("%02X ", frame_buf[i]);
-            }
-            printf("\n");
             send_frame_usb(frame_buf, len);
         }
-        // on a bad CRC or length we just loop and hunt for the next sync
     }
 }
