@@ -13,10 +13,8 @@
 #define PIN_SCK 18
 #define PIN_MOSI 19
 
-#define XFER_LEN 512 // must equal FRAME_XFER_LEN on the nRF
-#define SPI_HZ (1 * 1000 * 1000)
-#define MAX_FRAME 131072 // worst case RLE frame is about 128010 bytes with framing
-
+#define SPI_HZ (8 * 1000 * 1000)
+#define MAX_FRAME 131072
 static uint8_t frame_buf[MAX_FRAME];
 
 static inline uint8_t slave_read_byte(void)
@@ -67,14 +65,13 @@ static bool pico_spi_getc(uint8_t *out)
 static size_t spi_receive_frame(void)
 {
 
- 
     uint8_t prev = 0, b = 0;
 
     // 1. Hunt for sync words (0xAA followed by 0x55)
     while (true)
     {
         b = slave_read_byte();
-        printf("spi_receive_frame: got byte %02X\n", b);
+        // printf("spi_receive_frame: got byte %02X\n", b);
         if (prev == 0xAA && b == 0x55)
             break;
         prev = b;
@@ -127,13 +124,8 @@ static void send_frame_usb(const uint8_t *data, size_t length)
         stdio_put_string((const char *)data + sent, (int)n, false, false);
         sent += n;
     }
-    printf("Frame sent via USB %lu bytes and data: ", (unsigned long)length);
-    for (size_t i = 0; i < length; i++)
-    {
-        printf("%02X ", data[i]);
-    }
-    printf("\n");
-    stdio_flush();
+  
+    // stdio_flush();
 }
 int main(void)
 {
@@ -152,17 +144,22 @@ int main(void)
     gpio_set_function(PIN_MOSI, GPIO_FUNC_SPI);
     gpio_set_function(PIN_CS, GPIO_FUNC_SPI);
 
-    
     printf("SPI to USB bridge starting\n");
-    // TEST CONNECTION WITH NRFBOARD SEND A HELLO WORLD MESSAGE 
-    // AND SYNC WITH NRF 
+    // TEST CONNECTION WITH NRFBOARD SEND A HELLO WORLD MESSAGE
+    // AND SYNC WITH NRF
 
     // resync_hello();
     // uint8_t buf[12];
     // buf[0] = 'H';
     // spi_read_blocking(SPI_PORT, 0, &buf[1], 11);
+
+    const int LED_PIN = PICO_DEFAULT_LED_PIN;
+    gpio_init(LED_PIN);
+    gpio_set_dir(LED_PIN, GPIO_OUT);
     while (true)
-    {
+    {   
+
+        gpio_put(LED_PIN, true);
         size_t len = spi_receive_frame();
         if (len)
         {
