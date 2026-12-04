@@ -1,82 +1,170 @@
 #include <stdio.h>
-#include "pico/stdlib.h"
-#include "hardware/spi.h"
-#include "photo.h"
-#include "pico/stdio_usb.h"
 #include <stdbool.h>
-#include <string.h>
 #include <stdint.h>
-#define SPI_PORT spi0 // GPIO16-19 are SPI0 pins (RX/CSn/SCK/TX)
-#define MISO 16
-#define CS 17
-#define CLOCK_LINE 18
-#define MOSI 19
+#include <string.h>
 
-// SPI peripheral at 1 Mhz
-#define MHZ 1000000
+#include "pico/stdlib.h"
+#include "pico/stdio_usb.h"
+#include "hardware/spi.h"
 
-#define BUF_LEN 6
+#define SPI_PORT spi0
+#define PIN_MISO 16
+#define PIN_CS 17
+#define PIN_SCK 18
+#define PIN_MOSI 19
 
-void read_image_frame(const uint8_t *data, size_t length)
+#define SPI_HZ (8 * 1000 * 1000)
+#define MAX_FRAME 131072
+static uint8_t frame_buf[MAX_FRAME];
+
+static inline uint8_t slave_read_byte(void)
 {
-    sleep_ms(2000);
-
-    stdio_set_translate_crlf(&stdio_usb, false);
-
-    char header[64];
-
-    snprintf(header, sizeof(header), "Received image frame of length: %zu\n", length);
-
-    stdio_put_string(header, strlen(header), false, false);
-
-    sleep_ms(200);
-
-    const size_t chunk_size = 3072;
-    size_t bytes_sent = 0;
-
-    while (bytes_sent < length)
-    {
-        size_t bytes_to_send = (length - bytes_sent) < chunk_size ? (length - bytes_sent) : chunk_size;
-
-        for (size_t i = 0; i < bytes_to_send; i++)
-        {
-            putchar_raw(data[bytes_sent + i]);
-        }
-        bytes_sent += bytes_to_send;
-        sleep_ms(2);
-    }
-    const char END_OF_FILE_MARKER[] = "\n__IMAGE_EOF__\n";
-    stdio_put_string(END_OF_FILE_MARKER, strlen(END_OF_FILE_MARKER), false, false);
-    stdio_set_translate_crlf(&stdio_usb, true);
-}
-
-int main()
-{
-    stdio_init_all();
-
-    // printf("SPI SLAVE INIT... \n");
-
-    // spi_init(SPI_PORT, MHZ);
-
-    // gpio_set_function(MISO, GPIO_FUNC_SPI);
-    // gpio_set_function(CS, GPIO_FUNC_SPI);
-    // gpio_set_function(CLOCK_LINE, GPIO_FUNC_SPI);
-    // gpio_set_function(MOSI, GPIO_FUNC_SPI);
-
-    // spi_set_format(SPI_PORT, 8, SPI_CPOL_0, 0, SPI_MSB_FIRST);
-
-    // spi_set_slave(SPI_PORT, true);
-
-    // printf("SPI SLAVE INIT DONE... \n");
-    // uint8_t out_buf[BUF_LEN] = {'H', 'E', 'L', 'L', 'O', '!'};
-    // uint8_t in_buf[BUF_LEN] = {0};
-
-    // this would be the equivalent to 
-    read_image_frame(photo_jpg, photo_jpg_len);
-
-    while (true)
+    // Wait until the nRF master clocks in a byte into the RX FIFO
+    while (!spi_is_readable(SPI_PORT))
     {
         tight_loop_contents();
     }
-    return 0;
+    return (uint8_t)(spi_get_hw(SPI_PORT)->dr);
+}
+
+static void resync_hello(void)
+{
+    uint8_t b;
+    // discard anything already sitting in the FIFO
+    while (spi_is_readable(SPI_PORT))
+        (void)spi_get_hw(SPI_PORT)->dr;
+
+    // consume bytes until we see the start of the message
+    do
+    {
+        spi_read_blocking(SPI_PORT, 0, &b, 1);
+    } while (b != 'H');
+}
+static uint16_t crc16(const uint8_t *d, size_t n)
+{
+    uint16_t crc = 0xFFFF;
+    while (n--)
+    {
+        crc ^= (uint16_t)(*d++) << 8;
+        for (int i = 0; i < 8; i++)
+            crc = (crc & 0x8000) ? (uint16_t)((crc << 1) ^ 0x1021) : (uint16_t)(crc << 1);
+    }
+    return crc;
+}
+// non-blocking, like spi_getc
+static bool pico_spi_getc(uint8_t *out)
+{
+    if (!spi_is_readable(SPI_PORT))
+        return false;
+    *out = (uint8_t)spi_get_hw(SPI_PORT)->dr;
+    return true;
+}
+
+// Reads one packet into frame_buf: AA 55 | TYPE | LEN(4 LE) | PAYLOAD | CRC(2 LE)
+// Returns the total packet length, or 0 on a bad length or CRC.
+static size_t spi_receive_frame(void)
+{
+
+    uint8_t prev = 0, b = 0;
+
+    // 1. Hunt for sync words (0xAA followed by 0x55)
+    while (true)
+    {
+        b = slave_read_byte();
+        // printf("spi_receive_frame: got byte %02X\n", b);
+        if (prev == 0xAA && b == 0x55)
+            break;
+        prev = b;
+    }
+
+    frame_buf[0] = 0xAA;
+    frame_buf[1] = 0x55;
+
+    // 2. Read type (1 byte) + payload length (4 bytes LE)
+    for (int i = 2; i < 7; i++)
+    {
+        frame_buf[i] = slave_read_byte();
+    }
+
+    uint32_t len = (uint32_t)frame_buf[3] |
+                   ((uint32_t)frame_buf[4] << 8) |
+                   ((uint32_t)frame_buf[5] << 16) |
+                   ((uint32_t)frame_buf[6] << 24);
+
+    if (len > MAX_FRAME - 9)
+    {
+        return 0; // Invalid length or desync
+    }
+
+    // 3. Read payload + 2-byte CRC
+    size_t total = 7 + (size_t)len + 2;
+    for (size_t i = 7; i < total; i++)
+    {
+        frame_buf[i] = slave_read_byte();
+    }
+
+    // 4. Verify CRC (covers TYPE + LENGTH + PAYLOAD)
+    uint16_t rx_crc = (uint16_t)frame_buf[total - 2] | ((uint16_t)frame_buf[total - 1] << 8);
+    if (crc16(&frame_buf[2], 5 + (size_t)len) != rx_crc)
+    {
+        return 0; // Checksum mismatch
+    }
+
+    return total;
+}
+// Forward the packet to the host unchanged. No text, no markers.
+static void send_frame_usb(const uint8_t *data, size_t length)
+{
+    size_t sent = 0;
+    while (sent < length)
+    {
+        size_t n = length - sent;
+        if (n > 4096)
+            n = 4096;
+        stdio_put_string((const char *)data + sent, (int)n, false, false);
+        sent += n;
+    }
+  
+    // stdio_flush();
+}
+int main(void)
+{
+    stdio_init_all();
+    stdio_set_translate_crlf(&stdio_usb, false);
+
+    spi_init(SPI_PORT, SPI_HZ);
+
+    // MODE MUST MATCH THE nRF MASTER
+    spi_set_format(SPI_PORT, 8, SPI_CPOL_0, SPI_CPHA_1, SPI_MSB_FIRST);
+
+    spi_set_slave(SPI_PORT, true);
+
+    gpio_set_function(PIN_MISO, GPIO_FUNC_SPI);
+    gpio_set_function(PIN_SCK, GPIO_FUNC_SPI);
+    gpio_set_function(PIN_MOSI, GPIO_FUNC_SPI);
+    gpio_set_function(PIN_CS, GPIO_FUNC_SPI);
+
+    printf("SPI to USB bridge starting\n");
+    // TEST CONNECTION WITH NRFBOARD SEND A HELLO WORLD MESSAGE
+    // AND SYNC WITH NRF
+
+    // resync_hello();
+    // uint8_t buf[12];
+    // buf[0] = 'H';
+    // spi_read_blocking(SPI_PORT, 0, &buf[1], 11);
+
+    const int LED_PIN = PICO_DEFAULT_LED_PIN;
+    gpio_init(LED_PIN);
+    gpio_set_dir(LED_PIN, GPIO_OUT);
+    while (true)
+    {   
+
+        gpio_put(LED_PIN, true);
+        size_t len = spi_receive_frame();
+        if (len)
+        {
+
+            send_frame_usb(frame_buf, len);
+        }
+    }
 }
