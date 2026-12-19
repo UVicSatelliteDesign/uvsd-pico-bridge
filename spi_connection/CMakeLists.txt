@@ -24,6 +24,7 @@ pico_enable_stdio_usb(spi_connection 1)
 # byte also waits on GPIO0 at 115200 baud, which caps the transfer at ~11 kB/s.
 pico_enable_stdio_uart(spi_connection 0)
 
+
 # photo.h (xxd -i photo.jpg) is not committed. When it is missing, generate the
 # same array from PHOTO_JPG so a fresh clone builds; the default is a DOOM
 # E1M1 frame. Pass -DPHOTO_JPG=/path/to/image.jpg to embed another image.
